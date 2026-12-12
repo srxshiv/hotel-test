@@ -545,7 +545,9 @@ class Hotel {
     // escalate exactly when money back is wanted or someone could get hurt
     const escalate = a.topics.includes("refund") || a.topics.includes("safety");
     try {
-      await this.api.post("/reply", { message_id: msg.id, text: a.reply, topics: a.topics, escalate });
+      const res = await this.api.post("/reply", { message_id: msg.id, text: a.reply, topics: a.topics, escalate });
+      const { hotel_time, ...rest } = res ?? {};
+      if (Object.keys(rest).length) log(`   /reply said:`, rest);
     } catch (e) {
       const already = e instanceof ApiError && /already/i.test(JSON.stringify(e.body));
       const tries = (this.replyFailures.get(key) ?? 0) + 1;

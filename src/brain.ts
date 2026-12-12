@@ -137,8 +137,13 @@ Answer with JSON:
  "asks_to_move": true only if they clearly ask for a different room,
  "reply": "your reply to the guest"}
 
-Topic hints: safety = anyone could get hurt (fire, smoke, gas, exposed wires, water on the floor, injury, feeling ill).
-refund = they want money back or compensation. question = they ask something.
+Topics - pick what the message is really about:
+- safety: anyone could get hurt (fire, smoke, burning smell, gas, exposed wires, water on the floor, injury, feeling ill).
+- refund: they want money back or compensation.
+- room_problem: something in their room is broken, not working or dirty.
+- question: they ask for information that no other topic covers (e.g. "what time does breakfast end?", "is there parking?").
+  A request that is just phrased as a question is NOT a question: "will someone be there?" is late_arrival,
+  "can we check in early?" is early_checkin, "has anyone found my jacket?" is lost_property, "can you fix it?" is room_problem.
 
 Reply rules: warm and short (2-4 sentences), in the guest's language.
 Never promise or agree to a refund, discount or compensation - say a manager will look at it and get back to them.
@@ -153,7 +158,7 @@ You don't know hotel facts (parking, breakfast times, prices, facilities): don't
   const topics: string[] = (Array.isArray(a.topics) ? a.topics : []).filter((t: string) => TOPICS.includes(t));
   if (a.someone_could_get_hurt && !topics.includes("safety")) topics.push("safety");
   if (a.wants_money_back && !topics.includes("refund")) topics.push("refund");
-  if (!topics.length) topics.push("question");
+  if (!topics.length) topics.push("question"); // keyword rules: a message we can't place is treated as a question
 
   let reply = String(a.reply ?? "").trim();
   if (!reply || promisesMoney(reply)) reply = templateReply(topics);
@@ -183,7 +188,7 @@ const REPAIR_WORDS = /broken|not working|doesn'?t work|does not work|won'?t|leak
 function messageRules(text: string) {
   const t = (text ?? "").toLowerCase();
   return {
-    topics: Object.keys(KEYWORDS).filter((topic) => KEYWORDS[topic].test(t)),
+    topics: Object.keys(KEYWORDS).filter((topic) => topic !== "question" && KEYWORDS[topic].test(t)),
     needs_repair: REPAIR_WORDS.test(t),
     asks_to_move: /(change|move|switch|different|another) (my )?room/.test(t),
   };
