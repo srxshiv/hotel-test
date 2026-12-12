@@ -39,7 +39,7 @@ type State = {
   messages: Record<string, MessageAnswer>;
   notices: Record<string, NoticePlan>;
   repairs: RepairJob[];
-  repairing: { room: number; since: number } | null;
+  repairing: { room: number; until: number } | null;
 };
 
 const freshState = (day: string | null = null): State => ({
@@ -48,10 +48,14 @@ const freshState = (day: string | null = null): State => ({
 
 /** "2026-01-01T09:30:00" or "09:30" -> minutes since midnight */
 function minutes(time: unknown): number | null {
-  const m = String(time ?? "").match(/(\d{1,2}):(\d{2})/);
-  return m ? Number(m[1]) * 60 + Number(m[2]) : null;
+  const m = String(time ?? "").toLowerCase().match(/(\d{1,2}):(\d{2})\s*(am|pm)?/);
+  if (!m) return null;
+  const hour = (Number(m[1]) % 12) + (m[3] === "pm" ? 12 : m[3] === "am" ? 0 : Number(m[1]) >= 12 ? 12 : 0);
+  return hour * 60 + Number(m[2]);
 }
 
+const isOver = (s: any) =>
+  !!(s.finished || s.day_finished || s.done || ["finished", "over", "ended", "done", "complete", "completed"].includes(String(s.status).toLowerCase()));
 const roomSize = (r: Room) => SIZES[String(r.type).toLowerCase()] ?? ({ 1: 1, 2: 1, 3: 2, 4: 2, 5: 3 } as Record<number, number>)[Number(r.room) % 10] ?? 1;
 const roomFloor = (r: Room) => Number(r.floor) || Math.floor(Number(r.room) / 100);
 const fingerprint = (event: unknown) => createHash("md5").update(JSON.stringify(event)).digest("hex");
@@ -110,6 +114,7 @@ class Hotel {
           if (await this.dayOver()) break;
         }
       } catch (e) {
+        if (e instanceof ApiError && e.status === 410) break; // "The hotel day is over."
         warn("tick failed:", (e as Error).stack ?? String(e));
       }
       this.saveState();
@@ -124,8 +129,13 @@ class Hotel {
   private async waitForDay() {
     while (true) {
       try {
-        log("Hotel day is running:", await this.api.get("/status"));
-        return;
+        const status = await this.api.get("/status");
+        if (!isOver(status)) {
+          log("Hotel day is running:", status);
+          return;
+        }
+        log("Last day is finished, waiting for a new one...");
+        await sleep(5000);
       } catch (e) {
         log("Waiting for a day to start...", e instanceof ApiError ? e.body : String(e));
         await sleep(5000);
@@ -223,7 +233,10 @@ class Hotel {
         this.dirtySince.delete(room);
         break;
       case "repair.finished":
-        if (this.state.repairing?.room === room) this.state.repairing = null;
+        // there is one repair person, so any finished job means they're free again.
+        // Also drop queued jobs for this room: a POST that "failed" with a 503 may have gone through.
+        this.state.repairing = null;
+        this.state.repairs = this.state.repairs.filter((j) => j.room !== room);
         log(`Repair finished in ${room}`);
         break;
       case "notice":
@@ -244,7 +257,12 @@ class Hotel {
 
   private async refreshBookings() {
     // The report can be an hour old, so it only fills gaps: events are fresher.
-    const list: Booking[] = (await this.api.get("/bookings")).bookings ?? [];
+    const list: Booking[] = [];
+    for (let page = 1, pages = 1; page <= pages && page <= 20; page++) {
+      const data = await this.api.get(`/bookings?page=${page}`);
+      list.push(...(data.bookings ?? []));
+      pages = Number(data.pages) || 1;
+    }
     for (const b of list) {
       const id = String(b.booking_id);
       this.bookings[id] = { ...b, ...this.bookings[id] };
@@ -254,10 +272,9 @@ class Hotel {
 
   private async dayOver() {
     try {
-      const s = await this.api.get("/status");
-      return !!(s.finished || s.day_finished || s.done || ["finished", "over", "ended", "done", "complete", "completed"].includes(String(s.status).toLowerCase()));
-    } catch {
-      return false;
+      return isOver(await this.api.get("/status"));
+    } catch (e) {
+      return e instanceof ApiError && e.status === 410;
     }
   }
 
@@ -318,7 +335,9 @@ class Hotel {
   private readComment(bid: string) {
     const b = this.bookings[bid];
     const comment = String(b?.comment ?? "").trim();
-    if (!comment || this.state.comments[bid]?.comment === comment) return;
+    const cached = this.state.comments[bid];
+    // a keyword-rules answer is a stopgap: ask Gemini again on the next booking refresh
+    if (!comment || (cached?.comment === comment && (cached.reason !== "keyword rules" || !process.env.GEMINI_API_KEY))) return;
     this.background(`comment:${bid}`, async () => {
       const prefs = await brain.readComment({ ...b });
       this.state.comments[bid] = prefs;
@@ -479,7 +498,7 @@ class Hotel {
   private async sendRepair() {
     const st = this.state;
     if (st.repairing) {
-      if (this.now() - st.repairing.since < REPAIR_MINUTES + 15) return;
+      if (this.now() < st.repairing.until + 15) return;
       warn(`No repair.finished for ${st.repairing.room}, assuming the repair person is free again`);
       st.repairing = null;
     }
@@ -489,12 +508,13 @@ class Hotel {
       await this.api.post("/repair", { room: this.rooms.get(job.room)?.room ?? job.room });
     } catch (e) {
       warn(`repair ${job.room} failed:`, (e as Error).message);
-      const busy = e instanceof ApiError && (e.status === 409 || /busy/i.test(JSON.stringify(e.body)));
-      if (!busy && (job.tries = (job.tries ?? 0) + 1) >= 3) st.repairs.shift();
+      const busyUntil = e instanceof ApiError ? minutes((e.body as any)?.error?.match(/busy until (\d{1,2}:\d{2})/i)?.[1]) : null;
+      if (busyUntil != null) st.repairing = { room: job.room, until: busyUntil }; // wait instead of asking every second
+      else if ((job.tries = (job.tries ?? 0) + 1) >= 3) st.repairs.shift();
       return;
     }
     st.repairs.shift();
-    st.repairing = { room: job.room, since: this.now() };
+    st.repairing = { room: job.room, until: this.now() + REPAIR_MINUTES };
     log(`Repair person sent to ${job.room} (${job.why})`);
   }
 
@@ -576,6 +596,8 @@ class Hotel {
 
     for (const id of ids) {
       const plan = this.state.notices[id];
+      const until = minutes(plan.until);
+      if (until != null && this.now() >= until) continue; // e.g. "closed for one hour" is over
       plan.close_rooms.forEach((r) => rules.closed.add(r));
       plan.move_guests_from.forEach((r) => rules.evacuate.add(r));
       plan.no_cleaning.forEach((r) => rules.noClean.add(r));

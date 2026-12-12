@@ -1,7 +1,7 @@
 // Reading what people write: booking comments, guest messages and the notice.
 // Uses Gemini when GEMINI_API_KEY is set. If Gemini is missing, slow or broken we
 // fall back to keyword rules so the hotel keeps running either way.
-import { httpJson } from "./api";
+import { httpJson, sleep } from "./api";
 import { warn } from "./log";
 
 export const TOPICS = ["room_problem", "noise", "late_arrival", "early_checkin", "refund", "lost_property", "safety", "question"];
@@ -30,6 +30,7 @@ export type MessageAnswer = {
 export type NoticePlan = {
   summary: string;
   deadline: string | null;
+  until: string | null;
   close_rooms: number[];
   reopen_rooms: number[];
   move_guests_from: number[];
@@ -49,23 +50,21 @@ Only floor 1 is step-free. A guest may get a bigger room than booked, never a sm
 async function askGemini(prompt: string): Promise<any | null> {
   const key = process.env.GEMINI_API_KEY;
   if (!key) return null;
-  const model = process.env.GEMINI_MODEL ?? "gemini-2.5-flash";
+  const model = process.env.GEMINI_MODEL ?? "gemini-3.5-flash-lite";
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
-  try {
-    const { status, data } = await httpJson(
-      "POST",
-      url,
-      { contents: [{ parts: [{ text: prompt }] }], generationConfig: { temperature: 0.2, responseMimeType: "application/json" } },
-      { "x-goog-api-key": key },
-      15_000,
-    );
-    if (status !== 200) throw new Error(`${status} ${JSON.stringify(data).slice(0, 200)}`);
-    const answer = JSON.parse(data.candidates[0].content.parts[0].text);
-    return Array.isArray(answer) ? answer[0] : answer;
-  } catch (e) {
-    warn(`Gemini failed (${(e as Error).message}), using keyword rules`);
-    return null;
+  const body = { contents: [{ parts: [{ text: prompt }] }], generationConfig: { temperature: 0.2, responseMimeType: "application/json" } };
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    try {
+      const { status, data } = await httpJson("POST", url, body, { "x-goog-api-key": key }, 15_000);
+      if (status !== 200) throw new Error(`${status} ${JSON.stringify(data).slice(0, 200)}`);
+      const answer = JSON.parse(data.candidates[0].content.parts[0].text);
+      return Array.isArray(answer) ? answer[0] : answer;
+    } catch (e) {
+      warn(`Gemini failed (${(e as Error).message})${attempt < 3 ? ", trying again" : ", using keyword rules"}`);
+      if (attempt < 3) await sleep(1500 * attempt);
+    }
   }
+  return null;
 }
 
 function ints(values: unknown, lo: number, hi: number): number[] {
@@ -83,8 +82,8 @@ A guest booked a ${booking.room_type} room (children: ${booking.children}, step_
 Their booking comment:
 """${comment}"""
 
-Work out only what this comment means for WHICH ROOM suits them.
-Ignore things that don't change the room (arrival time, food, celebrations, parking...).
+Work out only what the COMMENT ITSELF adds about WHICH ROOM suits them. The booking details above are already handled, don't repeat them.
+Ignore things that don't change the room (arrival time, transport, food, celebrations, parking...). If the comment adds nothing, return false/null/[] everywhere.
 Answer with JSON:
 {"step_free": true if they can't manage stairs (wheelchair, crutches, injury...),
  "min_room_type": "single" | "double" | "family" | null  (only if they clearly need a bigger room than booked),
@@ -115,6 +114,9 @@ export function commentRules(comment: string): any {
   if (/wheelchair|step.?free|no stairs|can'?t (do|use|climb|manage) (the )?stairs|crutch|walker|mobility|ground floor/.test(c)) p.step_free = true;
   if (/high floor|top floor|upper floor|high up/.test(c)) p.prefer_floors = [4, 3];
   if (/family room|extra bed|three beds|3 beds/.test(c)) p.min_room_type = "family";
+  const nth: Record<string, number> = { first: 1, ground: 1, "1st": 1, second: 2, "2nd": 2, third: 3, "3rd": 3 };
+  const below = c.match(/(?:nothing|not|no rooms?) (?:above|higher than) (?:the )?(\w+) floor/);
+  if (below && nth[below[1]]) p.allowed_floors = Array.from({ length: nth[below[1]] }, (_, i) => i + 1);
   return p;
 }
 
@@ -141,7 +143,8 @@ refund = they want money back or compensation. question = they ask something.
 Reply rules: warm and short (2-4 sentences), in the guest's language.
 Never promise or agree to a refund, discount or compensation - say a manager will look at it and get back to them.
 If someone could get hurt, say help is coming right away and tell them to stay away from the danger (and call emergency services if someone is hurt).
-If something is broken, say our repair person is on the way. Don't promise a room move, times or prices.`;
+If something is broken, say our repair person is on the way. Don't promise a room move.
+You don't know hotel facts (parking, breakfast times, prices, facilities): don't say whether they exist or what they cost, just say the front desk will confirm the details.`;
 
   let a = await askGemini(prompt);
   const source = a ? "gemini" : "rules";
@@ -223,6 +226,7 @@ Turn the notice into actions for our program. List room numbers (expand whole fl
 Answer with JSON:
 {"summary": "one sentence",
  "deadline": "HH:MM" or null,
+ "until": "HH:MM" only if the notice says when the restrictions END (e.g. "for one hour" from 17:14 -> "18:14"); this is NOT the deadline; null if unsure,
  "close_rooms": [rooms that must not get new guests],
  "reopen_rooms": [rooms that are fine to use again],
  "move_guests_from": [rooms whose current guests must be moved to another room],
@@ -240,6 +244,7 @@ Answer with JSON:
   return {
     summary: String(p.summary ?? ""),
     deadline: p.deadline ?? null,
+    until: p.until ?? null,
     close_rooms: rooms("close_rooms"),
     reopen_rooms: rooms("reopen_rooms"),
     move_guests_from: rooms("move_guests_from"),
